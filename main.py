@@ -42,6 +42,8 @@ from security import get_current_user, require_admin
 
 # Unprotected routes (auth and root)
 app.include_router(auth_router)
+from exam_auth_router import router as exam_auth_router
+app.include_router(exam_auth_router)  # ตรวจ JWT เองแบบเข้ม ไม่ขึ้นกับ AUTH_MODE
 
 # User routes (protected by get_current_user, log-only in Phase 1)
 app.include_router(dashboard_router, dependencies=[Depends(get_current_user)])

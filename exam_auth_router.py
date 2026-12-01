@@ -1,0 +1,86 @@
+"""ออก Firebase custom token ให้ครูที่ล็อกอิน TeacherHub แล้ว (SPEC_EXAM_R1 ข้อ 4)
+
+ระบบติดตามซองข้อสอบเขียนลง Firestore project `tradesimschool` ซึ่งตรวจ JWT ของ TeacherHub เองไม่ได้
+endpoint นี้จึงตรวจ `sgs_token` แล้วออก custom token ที่มี claims:
+    teaccode  : รหัสครู
+    exam_role : 'admin' | 'center' | ''   (ตรวจใน firestore.rules)
+
+การตั้งค่าบน Cloud Run (ครูเป็นผู้ตั้ง — ไม่มีไฟล์ key):
+    FIREBASE_PROJECT_ID        = tradesimschool
+    FIREBASE_SIGNER_SA         = <service account ของ tradesimschool ที่ใช้เซ็น token>
+    EXAM_CENTER_TEACCODES      = รหัสครูกองกลาง คั่นด้วยจุลภาค เช่น 440,242
+  และให้ service account ที่รัน Cloud Run มีสิทธิ์ roles/iam.serviceAccountTokenCreator บน FIREBASE_SIGNER_SA
+"""
+import os
+from typing import Callable
+
+import jwt
+from fastapi import APIRouter, HTTPException, Request, status
+
+from auth_db import ADMIN_TEACCODES
+from auth_router import ALGORITHM, SECRET_KEY
+
+router = APIRouter(prefix="/api/exam", tags=["exam"])
+
+
+def _center_codes() -> set[str]:
+    raw = os.getenv("EXAM_CENTER_TEACCODES", "")
+    return {c.strip() for c in raw.split(",") if c.strip()}
+
+
+def exam_role_for(user: dict) -> str:
+    code = str(user.get("teaccode", "")).strip()
+    if user.get("is_admin") is True or code in ADMIN_TEACCODES:
+        return "admin"
+    if code in _center_codes():
+        return "center"
+    return ""
+
+
+def _default_minter(uid: str, claims: dict) -> str:
+    import firebase_admin
+    from firebase_admin import auth as fb_auth
+
+    try:
+        app = firebase_admin.get_app("exam")
+    except ValueError:
+        options = {"projectId": os.getenv("FIREBASE_PROJECT_ID", "tradesimschool")}
+        signer = os.getenv("FIREBASE_SIGNER_SA")
+        if signer:
+            options["serviceAccountId"] = signer
+        app = firebase_admin.initialize_app(options=options, name="exam")
+    token = fb_auth.create_custom_token(uid, claims, app=app)
+    return token.decode() if isinstance(token, bytes) else token
+
+
+# เปลี่ยนได้ในเทสต์
+mint_custom_token: Callable[[str, dict], str] = _default_minter
+
+
+def _user_from_bearer(request: Request) -> dict:
+    """ตรวจ JWT แบบเข้มเสมอ ไม่ขึ้นกับ AUTH_MODE"""
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+    try:
+        payload = jwt.decode(header.split(" ", 1)[1].strip(), SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+    user = payload.get("user") or {}
+    if not str(user.get("teaccode", "")).strip():
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "No teacher code")
+    return user
+
+
+@router.post("/firebase-token")
+def firebase_token(request: Request):
+    user = _user_from_bearer(request)
+    code = str(user["teaccode"]).strip()
+    role = exam_role_for(user)
+    try:
+        token = mint_custom_token(f"t_{code}", {"teaccode": code, "exam_role": role})
+    except Exception:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Firebase signer not configured")
+    return {"firebase_token": token, "teaccode": code, "exam_role": role, "name": user.get("name", "")}
