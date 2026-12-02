@@ -61,3 +61,40 @@ def test_missing_signer_503(monkeypatch):
         raise RuntimeError("no creds")
     monkeypatch.setattr(exam_auth_router, "mint_custom_token", boom)
     assert client.post(URL, headers=bearer()).status_code == 503
+
+
+# ---------- ลิงก์จุดสแกน ----------
+def make_link(**kw):
+    r = client.post("/api/exam/station-link", json={"station": "กองกลาง1", **kw}, headers=bearer("444", is_admin=True))
+    assert r.status_code == 200
+    return r.json()["key"]
+
+
+def test_station_link_admin_only():
+    r = client.post("/api/exam/station-link", json={"station": "x"}, headers=bearer("901"))
+    assert r.status_code == 403
+    assert client.post("/api/exam/station-link", json={"station": "x"}).status_code == 401
+
+
+def test_station_token_gives_center(fake_minter):
+    r = client.post("/api/exam/station-token", json={"key": make_link()})
+    assert r.status_code == 200
+    assert r.json()["exam_role"] == "center" and r.json()["teaccode"] == "ST:กองกลาง1"
+    uid, claims = fake_minter[-1]
+    assert uid.startswith("st_") and claims == {"teaccode": "ST:กองกลาง1", "exam_role": "center"}
+
+
+def test_station_token_rejects_login_jwt():
+    # JWT ล็อกอินครูปกติเอามาใช้แทน key ไม่ได้
+    tok = bearer("444", is_admin=True)["Authorization"].split(" ")[1]
+    assert client.post("/api/exam/station-token", json={"key": tok}).status_code == 401
+
+
+def test_station_token_bad_key():
+    assert client.post("/api/exam/station-token", json={"key": "x" * 40}).status_code == 401
+
+
+def test_station_revoked_by_epoch(monkeypatch):
+    key = make_link()
+    monkeypatch.setenv("EXAM_STATION_EPOCH", "2")
+    assert client.post("/api/exam/station-token", json={"key": key}).status_code == 401

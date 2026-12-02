@@ -84,3 +84,63 @@ def firebase_token(request: Request):
     except Exception:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Firebase signer not configured")
     return {"firebase_token": token, "teaccode": code, "exam_role": role, "name": user.get("name", "")}
+
+
+# ---------------------------------------------------------------------------
+# ลิงก์จุดสแกน (ไม่ต้องล็อกอิน) — SPEC: ครูอนุมัติ 2 ธ.ค. 2569
+# แอดมินสร้างลิงก์ → ในลิงก์มี key (JWT เซ็นด้วย SECRET_KEY, มีวันหมดอายุ)
+# เครื่องที่เปิดลิงก์แลก key เป็นสิทธิ์ 'center' ชื่อ ST:<ชื่อจุด>
+# ยกเลิกทุกลิงก์ทันที: เปลี่ยน env EXAM_STATION_EPOCH เป็นค่าใหม่ (ลิงก์เก่าใช้ไม่ได้)
+# ---------------------------------------------------------------------------
+import hashlib
+from datetime import datetime, timedelta, timezone
+
+from pydantic import BaseModel, Field
+
+STATION_TYP = "exam_station"
+
+
+def _epoch() -> str:
+    return os.getenv("EXAM_STATION_EPOCH", "1")
+
+
+class StationLinkIn(BaseModel):
+    station: str = Field(min_length=1, max_length=40)
+    days: int = Field(default=30, ge=1, le=120)
+
+
+class StationTokenIn(BaseModel):
+    key: str = Field(min_length=10, max_length=2000)
+
+
+@router.post("/station-link")
+def station_link(body: StationLinkIn, request: Request):
+    user = _user_from_bearer(request)
+    if exam_role_for(user) != "admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
+    station = body.station.strip()
+    exp = datetime.now(timezone.utc) + timedelta(days=body.days)
+    key = jwt.encode({"typ": STATION_TYP, "st": station, "ep": _epoch(), "by": str(user["teaccode"]),
+                      "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
+    return {"key": key, "station": station, "expires_at": exp.isoformat()}
+
+
+@router.post("/station-token")
+def station_token(body: StationTokenIn):
+    try:
+        p = jwt.decode(body.key, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Station link expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid station link")
+    if p.get("typ") != STATION_TYP or not p.get("st"):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid station link")
+    if str(p.get("ep")) != _epoch():
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Station link revoked")
+    code = "ST:" + p["st"]
+    uid = "st_" + hashlib.sha256(p["st"].encode()).hexdigest()[:20]
+    try:
+        token = mint_custom_token(uid, {"teaccode": code, "exam_role": "center"})
+    except Exception:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Firebase signer not configured")
+    return {"firebase_token": token, "teaccode": code, "exam_role": "center", "name": p["st"]}
