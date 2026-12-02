@@ -104,9 +104,15 @@ def _epoch() -> str:
     return os.getenv("EXAM_STATION_EPOCH", "1")
 
 
+# kind: 'center' = จุดสแกนกองกลาง (จ่าย/รับคืน/ตรวจสอบ/ครูรับ)
+#       'submit' = ลิงก์ส่งข้อสอบเข้าตู้ (ไม่มีสิทธิ์กองกลาง — ทำได้แค่ ยังไม่ส่ง → ส่งแล้ว)
+STATION_KINDS = {"center": ("ST:", "center"), "submit": ("SUB:", "")}
+
+
 class StationLinkIn(BaseModel):
     station: str = Field(min_length=1, max_length=40)
     days: int = Field(default=30, ge=1, le=120)
+    kind: str = Field(default="center", pattern="^(center|submit)$")
 
 
 class StationTokenIn(BaseModel):
@@ -120,9 +126,9 @@ def station_link(body: StationLinkIn, request: Request):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
     station = body.station.strip()
     exp = datetime.now(timezone.utc) + timedelta(days=body.days)
-    key = jwt.encode({"typ": STATION_TYP, "st": station, "ep": _epoch(), "by": str(user["teaccode"]),
+    key = jwt.encode({"typ": STATION_TYP, "st": station, "k": body.kind, "ep": _epoch(), "by": str(user["teaccode"]),
                       "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
-    return {"key": key, "station": station, "expires_at": exp.isoformat()}
+    return {"key": key, "station": station, "kind": body.kind, "expires_at": exp.isoformat()}
 
 
 @router.post("/station-token")
@@ -137,10 +143,14 @@ def station_token(body: StationTokenIn):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid station link")
     if str(p.get("ep")) != _epoch():
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Station link revoked")
-    code = "ST:" + p["st"]
-    uid = "st_" + hashlib.sha256(p["st"].encode()).hexdigest()[:20]
+    kind = p.get("k", "center")  # ลิงก์รุ่นแรกไม่มี k = จุดสแกนกองกลาง
+    if kind not in STATION_KINDS:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid station link")
+    prefix, role = STATION_KINDS[kind]
+    code = prefix + p["st"]
+    uid = prefix[:-1].lower() + "_" + hashlib.sha256(p["st"].encode()).hexdigest()[:20]
     try:
-        token = mint_custom_token(uid, {"teaccode": code, "exam_role": "center"})
+        token = mint_custom_token(uid, {"teaccode": code, "exam_role": role})
     except Exception:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Firebase signer not configured")
-    return {"firebase_token": token, "teaccode": code, "exam_role": "center", "name": p["st"]}
+    return {"firebase_token": token, "teaccode": code, "exam_role": role, "name": p["st"], "kind": kind}

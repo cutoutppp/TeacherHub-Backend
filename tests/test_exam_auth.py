@@ -98,3 +98,16 @@ def test_station_revoked_by_epoch(monkeypatch):
     key = make_link()
     monkeypatch.setenv("EXAM_STATION_EPOCH", "2")
     assert client.post("/api/exam/station-token", json={"key": key}).status_code == 401
+
+
+def test_submit_link_has_no_center_role(fake_minter):
+    r = client.post("/api/exam/station-link", json={"station": "ส่งข้อสอบ", "kind": "submit"}, headers=bearer("444", is_admin=True))
+    assert r.status_code == 200 and r.json()["kind"] == "submit"
+    t = client.post("/api/exam/station-token", json={"key": r.json()["key"]}).json()
+    assert t["exam_role"] == "" and t["teaccode"] == "SUB:ส่งข้อสอบ" and t["kind"] == "submit"
+    assert fake_minter[-1][1] == {"teaccode": "SUB:ส่งข้อสอบ", "exam_role": ""}
+
+
+def test_bad_kind_rejected():
+    r = client.post("/api/exam/station-link", json={"station": "x", "kind": "admin"}, headers=bearer("444", is_admin=True))
+    assert r.status_code == 422
